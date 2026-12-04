@@ -1,0 +1,8 @@
+{
+  "name": "Sankalp IAS",
+  "description": "Offline-first UPSC Civil Services exam preparation platform with daily current affairs, subject quizzes, timed mock tests, PYQ manuals, standard textbooks, revision planner, consistency streaks, and peer forum.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
