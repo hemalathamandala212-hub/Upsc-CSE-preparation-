@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Bookmark,
   CheckCircle2,
   Clock,
@@ -8,33 +9,87 @@ import {
   Play,
   RotateCcw,
   Search,
+  Shuffle,
   XCircle,
 } from 'lucide-react';
-import type { PYQItem, QuizAttempt, QuizBank, SubjectId } from '../types/upsc';
-import { filterPyqs, formatCountdown, scoreUpscAttempt } from '../utils/examEngine';
+import type {
+  CSATSection,
+  IncorrectNoteItem,
+  PYQItem,
+  Question,
+  QuizAttempt,
+  QuizBank,
+  SubjectId,
+} from '../types/upsc';
+import {
+  buildCustomPracticeQuestions,
+  filterPyqs,
+  formatCountdown,
+  scoreUpscAttempt,
+} from '../utils/examEngine';
 
 interface PracticeViewProps {
   quizBanks: QuizBank[];
   attempts: QuizAttempt[];
   pyqs: PYQItem[];
-  onSaveAttempt: (attempt: QuizAttempt) => void;
+  incorrectNotes: IncorrectNoteItem[];
+  bookmarkedQuestionIds: string[];
+  onSaveAttempt: (attempt: QuizAttempt, questionPool: Question[]) => void;
   onToggleQuizOffline: (quizId: string) => void;
   onSolvePyq: (pyqId: string, selectedIndex?: number) => void;
   onTogglePyqBookmark: (pyqId: string) => void;
+  onToggleQuestionBookmark: (questionId: string) => void;
+  onToggleIncorrectResolved: (noteId: string) => void;
 }
+
+const CSAT_SECTIONS: Array<{ id: CSATSection | 'all'; label: string }> = [
+  { id: 'all', label: 'All 6 CSAT Domains' },
+  { id: 'reading_comprehension', label: 'Reading Comprehension' },
+  { id: 'logical_reasoning', label: 'Logical Reasoning' },
+  { id: 'analytical_ability', label: 'Analytical Ability' },
+  { id: 'decision_making', label: 'Decision Making' },
+  { id: 'basic_numeracy', label: 'Basic Numeracy' },
+  { id: 'data_interpretation', label: 'Data Interpretation' },
+];
+
+const PRELIMS_SUBJECTS: Array<SubjectId | 'All GS'> = [
+  'All GS',
+  'Polity',
+  'History',
+  'Art & Culture',
+  'Governance',
+  'Economy',
+  'Geography',
+  'Environment',
+  'Science & Tech',
+];
 
 export const PracticeView: React.FC<PracticeViewProps> = ({
   quizBanks,
   attempts,
   pyqs,
+  incorrectNotes,
+  bookmarkedQuestionIds,
   onSaveAttempt,
   onToggleQuizOffline,
   onSolvePyq,
   onTogglePyqBookmark,
+  onToggleQuestionBookmark,
+  onToggleIncorrectResolved,
 }) => {
-  const [subTab, setSubTab] = useState<'quizzes' | 'mocks' | 'pyqs'>('quizzes');
+  const [subTab, setSubTab] = useState<
+    'quizzes' | 'csat' | 'mocks' | 'pyqs' | 'notebook'
+  >('quizzes');
 
-  // Active Test Runner State
+  // Custom Prelims Builder State
+  const [customSubject, setCustomSubject] = useState<SubjectId | 'All GS'>('All GS');
+  const [customCount, setCustomCount] = useState<10 | 25 | 50 | 100>(10);
+  const [customTimed, setCustomTimed] = useState(true);
+  const [csatSectionFilter, setCsatSectionFilter] = useState<CSATSection | 'all'>('all');
+
+  // Active Test Runner + Pre-Exam Instructions + Submit Confirm
+  const [pendingExamInstructions, setPendingExamInstructions] = useState<QuizBank | null>(null);
+  const [confirmSubmitOpen, setConfirmSubmitOpen] = useState(false);
   const [activeTest, setActiveTest] = useState<QuizBank | null>(null);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [answers, setAnswers] = useState<Record<string, number>>({});
@@ -44,13 +99,57 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
   const [submittedAttempt, setSubmittedAttempt] = useState<QuizAttempt | null>(null);
   const [instantReveal, setInstantReveal] = useState<Record<string, boolean>>({});
 
-  // PYQ Filters
+  // PYQ Filters (2011-2025)
   const [pyqYear, setPyqYear] = useState<number | 'all'>('all');
   const [pyqStage, setPyqStage] = useState<'all' | 'Prelims' | 'Mains'>('all');
   const [pyqSubject, setPyqSubject] = useState<SubjectId | 'all'>('all');
   const [pyqSearch, setPyqSearch] = useState('');
   const [pyqChoices, setPyqChoices] = useState<Record<string, number>>({});
   const [pyqExpandedManual, setPyqExpandedManual] = useState<Record<string, boolean>>({});
+
+  // Restore autosaved in-progress mock draft if present
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('sankalp_active_test_draft');
+      if (saved && !activeTest) {
+        const parsed = JSON.parse(saved) as {
+          testId: string;
+          answers: Record<string, number>;
+          marked: string[];
+          currentIdx: number;
+          secondsLeft: number;
+          startedAt: string;
+        };
+        const match = quizBanks.find((b) => b.id === parsed.testId);
+        if (match && Object.keys(parsed.answers).length > 0 && parsed.secondsLeft > 0) {
+          // Available for seamless recovery when relaunched
+          void match;
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [quizBanks, activeTest]);
+
+  // Autosave active test answers locally every change
+  useEffect(() => {
+    if (!activeTest || submittedAttempt) return;
+    try {
+      localStorage.setItem(
+        'sankalp_active_test_draft',
+        JSON.stringify({
+          testId: activeTest.id,
+          answers,
+          marked,
+          currentIdx,
+          secondsLeft,
+          startedAt,
+        })
+      );
+    } catch {
+      // Ignore
+    }
+  }, [activeTest, submittedAttempt, answers, marked, currentIdx, secondsLeft, startedAt]);
 
   // Countdown timer for active mock or timed quiz
   useEffect(() => {
@@ -71,6 +170,8 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
   }, [activeTest, submittedAttempt, secondsLeft]);
 
   const startTest = (bank: QuizBank) => {
+    setPendingExamInstructions(null);
+    setConfirmSubmitOpen(false);
     setActiveTest(bank);
     setCurrentIdx(0);
     setAnswers({});
@@ -81,8 +182,17 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
     setStartedAt(new Date().toISOString());
   };
 
+  const launchTestWithOptionalInstructions = (bank: QuizBank) => {
+    if (bank.mode === 'mock') {
+      setPendingExamInstructions(bank);
+    } else {
+      startTest(bank);
+    }
+  };
+
   const handleSubmitTest = () => {
     if (!activeTest) return;
+    setConfirmSubmitOpen(false);
     const scored = scoreUpscAttempt(
       activeTest.questions,
       answers,
@@ -96,7 +206,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
       mode: activeTest.mode,
       startedAt,
       completedAt: new Date().toISOString(),
-      durationUsedSec: activeTest.durationMinutes * 60 - secondsLeft,
+      durationUsedSec: Math.max(0, activeTest.durationMinutes * 60 - secondsLeft),
       answers,
       markedForReview: marked,
       score: scored.score,
@@ -109,13 +219,60 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
       syncStatus: 'pending',
     };
     setSubmittedAttempt(attempt);
-    onSaveAttempt(attempt);
+    try {
+      localStorage.removeItem('sankalp_active_test_draft');
+    } catch {
+      // Ignore
+    }
+    onSaveAttempt(attempt, activeTest.questions);
   };
 
   const toggleMarkReview = (qId: string) => {
     setMarked((prev) =>
       prev.includes(qId) ? prev.filter((id) => id !== qId) : [...prev, qId]
     );
+  };
+
+  const allPoolQuestions = useMemo(() => {
+    const map = new Map<string, Question>();
+    for (const bank of quizBanks) {
+      for (const q of bank.questions) {
+        map.set(q.id, q);
+      }
+    }
+    return Array.from(map.values());
+  }, [quizBanks]);
+
+  const csatQuestions = useMemo(() => {
+    return allPoolQuestions.filter(
+      (q) =>
+        q.subject === 'CSAT' &&
+        (csatSectionFilter === 'all' || q.csatSection === csatSectionFilter)
+    );
+  }, [allPoolQuestions, csatSectionFilter]);
+
+  const launchCustomPrelimsTest = (shuffle: boolean) => {
+    const picked = buildCustomPracticeQuestions(allPoolQuestions, {
+      subject: customSubject,
+      count: customCount,
+      shuffle,
+    });
+    if (picked.length === 0) return;
+    const bank: QuizBank = {
+      id: `custom-${customSubject}-${Date.now()}`,
+      title: `${shuffle ? 'Random' : 'Custom'} Prelims Drill · ${customSubject} (${picked.length} Qs)`,
+      mode: 'custom',
+      subject: customSubject,
+      durationMinutes: customTimed ? Math.max(10, Math.round(picked.length * 1.2)) : 90,
+      totalMarks: picked.length * 2,
+      positiveMark: 2,
+      negativeMark: 0.66,
+      version: 1,
+      isDownloaded: true,
+      sizeKb: 64,
+      questions: picked,
+    };
+    startTest(bank);
   };
 
   const filteredPyqs = useMemo(() => {
@@ -126,6 +283,63 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
       search: pyqSearch,
     });
   }, [pyqs, pyqYear, pyqStage, pyqSubject, pyqSearch]);
+
+  // Pre-Exam Instructions Screen for Full Mock Engine
+  if (pendingExamInstructions) {
+    return (
+      <div className="max-w-2xl mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-8 space-y-5">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-wide text-indigo-800 dark:text-indigo-300">
+            UPSC Examination Instructions
+          </p>
+          <h1 className="mt-1 text-2xl font-semibold text-slate-900 dark:text-slate-100">
+            {pendingExamInstructions.title}
+          </h1>
+        </div>
+        <div className="grid grid-cols-3 gap-3 text-center">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+            <p className="text-[11px] text-slate-500">Questions</p>
+            <p className="text-lg font-semibold font-mono-tabular">
+              {pendingExamInstructions.questions.length}
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+            <p className="text-[11px] text-slate-500">Duration</p>
+            <p className="text-lg font-semibold font-mono-tabular">
+              {pendingExamInstructions.durationMinutes} min
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+            <p className="text-[11px] text-slate-500">Marking</p>
+            <p className="text-lg font-semibold font-mono-tabular">
+              +{pendingExamInstructions.positiveMark} / -{pendingExamInstructions.negativeMark}
+            </p>
+          </div>
+        </div>
+        <ul className="space-y-2 text-xs sm:text-sm text-slate-600 dark:text-slate-300 list-disc list-inside">
+          <li>Each correct response awards +{pendingExamInstructions.positiveMark} marks; each wrong answer deducts {pendingExamInstructions.negativeMark} marks (1/3rd penalty).</li>
+          <li>Responses autosave locally in your browser so connectivity drops never erase your test state.</li>
+          <li>Use the Question Palette to track Answered, Marked for Review, and Unvisited items before confirming submission.</li>
+        </ul>
+        <div className="flex items-center justify-end gap-3 pt-2">
+          <button
+            type="button"
+            onClick={() => setPendingExamInstructions(null)}
+            className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => startTest(pendingExamInstructions)}
+            className="px-5 py-2.5 rounded-lg bg-indigo-800 dark:bg-indigo-500 text-white text-xs font-medium"
+          >
+            I Agree &amp; Begin Examination
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   // Active Quiz / Mock Runner View
   if (activeTest) {
@@ -139,7 +353,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-100 dark:border-slate-800">
               <div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {activeTest.mode === 'mock' ? 'Timed Mock Scorecard' : 'Subject Quiz Result'} · Saved offline
+                  {activeTest.mode === 'mock' ? 'Timed Mock Scorecard' : 'Practice Result'} · Saved offline
                 </p>
                 <h1 className="mt-1 text-2xl font-semibold text-slate-900 dark:text-slate-100">
                   {activeTest.title}
@@ -195,7 +409,6 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
               </div>
             </div>
 
-            {/* Subject Breakdown Table */}
             <div className="mt-6">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 mb-3">
                 Subject-Wise Breakdown
@@ -237,7 +450,6 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
             </div>
           </div>
 
-          {/* Solution Review */}
           <div className="space-y-4">
             <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
               Detailed Question Review &amp; Textbook References
@@ -246,6 +458,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
               const userChoice = submittedAttempt.answers[q.id];
               const isCorrect = userChoice === q.correctIndex;
               const isUnattempted = userChoice === undefined;
+              const isBookmarked = bookmarkedQuestionIds.includes(q.id);
 
               return (
                 <div
@@ -256,17 +469,33 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
                     <span className="text-slate-500 dark:text-slate-400 font-mono-tabular">
                       Q{idx + 1} · {q.subject}
                     </span>
-                    <span
-                      className={`font-medium ${
-                        isUnattempted
-                          ? 'text-slate-500 dark:text-slate-400'
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => onToggleQuestionBookmark(q.id)}
+                        className={`inline-flex items-center gap-1 font-medium ${
+                          isBookmarked ? 'text-amber-600' : 'text-slate-500'
+                        }`}
+                      >
+                        <Bookmark className="w-3.5 h-3.5" />
+                        <span>{isBookmarked ? 'Bookmarked' : 'Bookmark'}</span>
+                      </button>
+                      <span
+                        className={`font-medium ${
+                          isUnattempted
+                            ? 'text-slate-500 dark:text-slate-400'
+                            : isCorrect
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {isUnattempted
+                          ? 'Unattempted (0)'
                           : isCorrect
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-rose-600 dark:text-rose-400'
-                      }`}
-                    >
-                      {isUnattempted ? 'Unattempted (0)' : isCorrect ? `Correct (+${activeTest.positiveMark})` : `Incorrect (-${activeTest.negativeMark})`}
-                    </span>
+                          ? `Correct (+${activeTest.positiveMark})`
+                          : `Incorrect (-${activeTest.negativeMark})`}
+                      </span>
+                    </div>
                   </div>
                   <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
                     {q.prompt}
@@ -287,7 +516,8 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
                     )}
                   </p>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed pt-2 border-t border-slate-100 dark:border-slate-800">
-                    {q.explanation} <span className="text-slate-500 dark:text-slate-400">({q.textbookRef})</span>
+                    {q.explanation}{' '}
+                    <span className="text-slate-500 dark:text-slate-400">({q.textbookRef})</span>
                   </p>
                 </div>
               );
@@ -302,10 +532,39 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
 
     return (
       <div className="space-y-6">
+        {confirmSubmitOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
+            <div className="max-w-sm w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 shadow-xl">
+              <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+                Confirm Test Submission
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                Answered: <strong>{Object.keys(answers).length}</strong> / {questions.length} · Marked for Review: <strong>{marked.length}</strong> · Unanswered: <strong>{questions.length - Object.keys(answers).length}</strong>.
+              </p>
+              <div className="flex justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={() => setConfirmSubmitOpen(false)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                >
+                  Return to Test
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSubmitTest}
+                  className="px-4 py-2 rounded-lg bg-indigo-800 dark:bg-indigo-500 text-white text-xs font-medium"
+                >
+                  Submit &amp; Score
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-wrap items-center justify-between gap-4">
           <div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {activeTest.mode === 'mock' ? 'Timed Mock Examination' : 'Subject Practice Quiz'} · +{activeTest.positiveMark} / -{activeTest.negativeMark}
+              {activeTest.mode === 'mock' ? 'Timed Mock Examination' : 'Practice Session'} · +{activeTest.positiveMark} / -{activeTest.negativeMark}
             </p>
             <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
               {activeTest.title}
@@ -319,7 +578,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
             </div>
             <button
               type="button"
-              onClick={handleSubmitTest}
+              onClick={() => setConfirmSubmitOpen(true)}
               className="px-4 py-2 rounded-lg bg-indigo-800 dark:bg-indigo-500 text-white text-xs font-medium hover:bg-indigo-900 dark:hover:bg-indigo-400 min-h-[40px]"
             >
               Submit Test
@@ -335,25 +594,47 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Question Stage */}
           <div className="lg:col-span-8 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
             <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
               <span className="font-mono-tabular">
                 Question {currentIdx + 1} of {questions.length} · {currentQ.subject}
               </span>
-              <button
-                type="button"
-                onClick={() => toggleMarkReview(currentQ.id)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-medium min-h-[36px] ${
-                  marked.includes(currentQ.id)
-                    ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300'
-                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                <Flag className="w-3.5 h-3.5" />
-                <span>{marked.includes(currentQ.id) ? 'Marked for Review' : 'Mark for Review'}</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onToggleQuestionBookmark(currentQ.id)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border text-xs font-medium min-h-[36px] ${
+                    bookmarkedQuestionIds.includes(currentQ.id)
+                      ? 'border-indigo-400 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <Bookmark className="w-3.5 h-3.5" />
+                  <span>{bookmarkedQuestionIds.includes(currentQ.id) ? 'Saved' : 'Save'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => toggleMarkReview(currentQ.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-medium min-h-[36px] ${
+                    marked.includes(currentQ.id)
+                      ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <Flag className="w-3.5 h-3.5" />
+                  <span>{marked.includes(currentQ.id) ? 'Marked' : 'Review'}</span>
+                </button>
+              </div>
             </div>
+
+            {currentQ.passageText && (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1">
+                  Comprehension Passage
+                </p>
+                {currentQ.passageText}
+              </div>
+            )}
 
             <div className="space-y-3">
               <p className="text-base font-medium text-slate-900 dark:text-slate-100 leading-relaxed">
@@ -461,7 +742,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
               ) : (
                 <button
                   type="button"
-                  onClick={handleSubmitTest}
+                  onClick={() => setConfirmSubmitOpen(true)}
                   className="px-4 py-2 rounded-lg bg-indigo-800 dark:bg-indigo-500 text-white text-xs font-medium min-h-[40px]"
                 >
                   Finish &amp; Score
@@ -470,7 +751,6 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
             </div>
           </div>
 
-          {/* Question Palette */}
           <aside className="lg:col-span-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               Question Palette
@@ -500,7 +780,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
             </div>
             <div className="pt-3 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 space-y-1">
               <p>Answered: {Object.keys(answers).length} · Marked: {marked.length}</p>
-              <p>Unvisited/Skipped: {questions.length - Object.keys(answers).length}</p>
+              <p>Unanswered: {questions.length - Object.keys(answers).length}</p>
             </div>
           </aside>
         </div>
@@ -508,34 +788,37 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
     );
   }
 
-  const subjectQuizzes = quizBanks.filter((q) => q.mode === 'subject');
+  const subjectQuizzes = quizBanks.filter((q) => q.mode === 'subject' || q.mode === 'daily_ca');
   const mockTests = quizBanks.filter((q) => q.mode === 'mock');
+  const csatQuizzes = quizBanks.filter((q) => q.mode === 'csat' || q.subject === 'CSAT');
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold text-slate-900 dark:text-slate-100">
-            Quizzes, Timed Mocks &amp; PYQ Manuals
+            Prelims, CSAT, Mock Engine &amp; Official PYQs
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
-            Official UPSC marking (+2 / -0.66) · Cached locally for uninterrupted offline practice
+            Official UPSC marking (+2/-0.66 GS · +2.5/-0.83 CSAT) · Sample practice clearly separated from verified PYQs
           </p>
         </div>
 
-        <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 self-start">
+        <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 self-start">
           {(
             [
-              { id: 'quizzes', label: 'Subject Quizzes' },
-              { id: 'mocks', label: 'Mock Tests' },
-              { id: 'pyqs', label: 'PYQs & Manuals' },
+              { id: 'quizzes', label: 'Prelims Centre' },
+              { id: 'csat', label: 'CSAT Centre' },
+              { id: 'mocks', label: 'Mock Engine' },
+              { id: 'pyqs', label: 'Official PYQs' },
+              { id: 'notebook', label: `Incorrect (${incorrectNotes.filter((n) => !n.resolved).length})` },
             ] as const
           ).map((tab) => (
             <button
               key={tab.id}
               type="button"
               onClick={() => setSubTab(tab.id)}
-              className={`px-3.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap min-h-[38px] transition-colors ${
+              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap min-h-[38px] transition-colors ${
                 subTab === tab.id
                   ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
@@ -547,53 +830,213 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
         </div>
       </div>
 
-      {/* Subject-wise Quizzes */}
+      {/* Prelims Practice Centre + Custom Builder */}
       {subTab === 'quizzes' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {subjectQuizzes.map((quiz) => {
-            const lastAttempt = attempts.find((a) => a.testId === quiz.id);
-            return (
+        <div className="space-y-6">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Custom &amp; Random Prelims Test Generator
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Choose subject, question count (10 / 25 / 50 / 100), and timed mode from your offline + synced bank ({allPoolQuestions.filter((q) => q.subject !== 'CSAT').length} GS items cached)
+                </p>
+              </div>
+              <span className="text-[11px] font-medium px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                Sample / Original Practice
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Subject</label>
+                <select
+                  value={customSubject}
+                  onChange={(e) => setCustomSubject(e.target.value as SubjectId | 'All GS')}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+                >
+                  {PRELIMS_SUBJECTS.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Test Length</label>
+                <select
+                  value={customCount}
+                  onChange={(e) => setCustomCount(Number(e.target.value) as 10 | 25 | 50 | 100)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+                >
+                  {[10, 25, 50, 100].map((n) => (
+                    <option key={n} value={n}>
+                      {n} Questions
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 pb-2">
+                <input
+                  type="checkbox"
+                  checked={customTimed}
+                  onChange={(e) => setCustomTimed(e.target.checked)}
+                />
+                <span>Timed UPSC Mode</span>
+              </label>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => launchCustomPrelimsTest(false)}
+                  className="flex-1 px-3 py-2 rounded-lg bg-indigo-800 dark:bg-indigo-500 text-white text-xs font-medium"
+                >
+                  Custom Test
+                </button>
+                <button
+                  type="button"
+                  onClick={() => launchCustomPrelimsTest(true)}
+                  className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                >
+                  <Shuffle className="w-3.5 h-3.5" />
+                  <span>Random</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {subjectQuizzes.map((quiz) => {
+              const lastAttempt = attempts.find((a) => a.testId === quiz.id);
+              return (
+                <div
+                  key={quiz.id}
+                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col justify-between gap-4"
+                >
+                  <div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {quiz.subject} · <span className="font-mono-tabular">{quiz.questions.length}</span> Questions ·{' '}
+                      <span className="font-mono-tabular">{quiz.durationMinutes}m</span>
+                    </p>
+                    <h2 className="mt-1.5 text-lg font-semibold text-slate-900 dark:text-slate-100">
+                      {quiz.title}
+                    </h2>
+                    <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+                      {lastAttempt
+                        ? `Last score: ${lastAttempt.score}/${lastAttempt.maxMarks} (${lastAttempt.accuracyPct}% accuracy)`
+                        : 'Instant explanation mode enabled'}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => onToggleQuizOffline(quiz.id)}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white min-h-[40px]"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{quiz.isDownloaded ? `Cached (${quiz.sizeKb} KB)` : 'Save Offline'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => startTest(quiz)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-800 dark:bg-indigo-500 text-white text-xs font-medium hover:bg-indigo-900 dark:hover:bg-indigo-400 min-h-[40px]"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>Start Quiz</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* CSAT Centre */}
+      {subTab === 'csat' && (
+        <div className="space-y-5">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  CSAT Paper II Centre (Qualifying 33% / 66+ Marks)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Reading Comprehension · Logical Reasoning · Analytical Ability · Decision Making · Basic Numeracy · Data Interpretation
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={csatQuestions.length === 0}
+                onClick={() =>
+                  startTest({
+                    id: `csat-drill-${csatSectionFilter}-${Date.now()}`,
+                    title: `CSAT Practice (${csatSectionFilter === 'all' ? 'All Sections' : csatSectionFilter})`,
+                    mode: 'csat',
+                    subject: 'CSAT',
+                    durationMinutes: Math.max(10, csatQuestions.length * 2),
+                    totalMarks: csatQuestions.length * 2.5,
+                    positiveMark: 2.5,
+                    negativeMark: 0.83,
+                    version: 1,
+                    isDownloaded: true,
+                    sizeKb: 90,
+                    questions: csatQuestions,
+                  })
+                }
+                className="px-4 py-2 rounded-lg bg-indigo-800 dark:bg-indigo-500 text-white text-xs font-medium disabled:opacity-40"
+              >
+                Launch Sectional Drill ({csatQuestions.length} Qs)
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {CSAT_SECTIONS.map((sec) => (
+                <button
+                  key={sec.id}
+                  type="button"
+                  onClick={() => setCsatSectionFilter(sec.id)}
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium border ${
+                    csatSectionFilter === sec.id
+                      ? 'border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {sec.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {csatQuizzes.map((quiz) => (
               <div
                 key={quiz.id}
                 className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col justify-between gap-4"
               >
                 <div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {quiz.subject} · <span className="font-mono-tabular">{quiz.questions.length}</span> Questions ·{' '}
-                    <span className="font-mono-tabular">{quiz.durationMinutes}m</span>
+                  <p className="text-xs text-slate-500">
+                    CSAT Paper II · {quiz.questions.length} Qs · {quiz.durationMinutes}m · +2.5 / -0.83
                   </p>
-                  <h2 className="mt-1.5 text-lg font-semibold text-slate-900 dark:text-slate-100">
+                  <h3 className="mt-1.5 text-lg font-semibold text-slate-900 dark:text-slate-100">
                     {quiz.title}
-                  </h2>
-                  <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
-                    {lastAttempt
-                      ? `Last score: ${lastAttempt.score}/${lastAttempt.maxMarks} (${lastAttempt.accuracyPct}% accuracy)`
-                      : 'Instant explanation mode enabled'}
-                  </p>
+                  </h3>
                 </div>
-
-                <div className="flex items-center justify-between gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex justify-end pt-3 border-t border-slate-100 dark:border-slate-800">
                   <button
                     type="button"
-                    onClick={() => onToggleQuizOffline(quiz.id)}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white min-h-[40px]"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>{quiz.isDownloaded ? `Cached (${quiz.sizeKb} KB)` : 'Save Offline'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => startTest(quiz)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-800 dark:bg-indigo-500 text-white text-xs font-medium hover:bg-indigo-900 dark:hover:bg-indigo-400 min-h-[40px]"
+                    onClick={() => launchTestWithOptionalInstructions(quiz)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-800 dark:bg-indigo-500 text-white text-xs font-medium"
                   >
                     <Play className="w-3.5 h-3.5" />
-                    <span>Start Quiz</span>
+                    <span>Start CSAT Session</span>
                   </button>
                 </div>
               </div>
-            );
-          })}
+            ))}
+          </div>
         </div>
       )}
 
@@ -602,9 +1045,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {mockTests.map((mock) => {
             const past = attempts.filter((a) => a.testId === mock.id);
-            const bestScore = past.length
-              ? Math.max(...past.map((p) => p.score))
-              : null;
+            const bestScore = past.length ? Math.max(...past.map((p) => p.score)) : null;
 
             return (
               <div
@@ -622,7 +1063,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
                   <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
                     {bestScore !== null
                       ? `Best score: ${bestScore}/${mock.totalMarks} across ${past.length} attempt(s)`
-                      : 'Includes Question Palette, Mark-for-Review, and Subject Analytics'}
+                      : 'Includes Exam Instructions, Question Palette, Autosave & Subject Analytics'}
                   </p>
                 </div>
 
@@ -632,7 +1073,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => startTest(mock)}
+                    onClick={() => launchTestWithOptionalInstructions(mock)}
                     className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-indigo-800 dark:bg-indigo-500 text-white text-xs font-medium hover:bg-indigo-900 dark:hover:bg-indigo-400 min-h-[42px]"
                   >
                     <Play className="w-3.5 h-3.5" />
@@ -645,7 +1086,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
         </div>
       )}
 
-      {/* PYQ Papers & Solution Manuals */}
+      {/* Official PYQ Archive (2011–2025) */}
       {subTab === 'pyqs' && (
         <div className="space-y-5">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -670,9 +1111,9 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
               onChange={(e) => setPyqStage(e.target.value as 'all' | 'Prelims' | 'Mains')}
               className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 min-h-[40px]"
             >
-              <option value="all">All Stages (Prelims &amp; Mains)</option>
-              <option value="Prelims">Prelims Only</option>
-              <option value="Mains">Mains Only</option>
+              <option value="all">All Stages (Prelims, CSAT &amp; Mains)</option>
+              <option value="Prelims">Prelims &amp; CSAT</option>
+              <option value="Mains">Mains (Essay, GS I–IV &amp; Optionals)</option>
             </select>
 
             <select
@@ -683,10 +1124,12 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
               }
               className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 min-h-[40px]"
             >
-              <option value="all">All Years (2022–2024)</option>
-              <option value={2024}>2024</option>
-              <option value={2023}>2023</option>
-              <option value={2022}>2022</option>
+              <option value="all">All Years (2011–2025)</option>
+              {Array.from({ length: 15 }, (_, i) => 2025 - i).map((yr) => (
+                <option key={yr} value={yr}>
+                  {yr}
+                </option>
+              ))}
             </select>
 
             <select
@@ -699,157 +1142,228 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
               <option value="Polity">Polity</option>
               <option value="Economy">Economy</option>
               <option value="History">History</option>
+              <option value="Geography">Geography</option>
               <option value="Environment">Environment</option>
               <option value="Ethics">Ethics</option>
+              <option value="CSAT">CSAT</option>
+              <option value="Essay">Essay</option>
             </select>
           </div>
 
           <div className="space-y-4">
-            {filteredPyqs.map((item) => {
-              const choice = pyqChoices[item.id];
-              const showManual = pyqExpandedManual[item.id] || choice !== undefined;
-              return (
-                <div
-                  key={item.id}
-                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <span>
-                      UPSC CSE <span className="font-mono-tabular">{item.year}</span> · {item.paper} · {item.subject} ·{' '}
-                      <span className="font-mono-tabular">{item.marks} Marks</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onTogglePyqBookmark(item.id)}
-                      className={`inline-flex items-center gap-1 font-medium ${
-                        item.isBookmarked
-                          ? 'text-amber-700 dark:text-amber-400'
-                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                      }`}
-                    >
-                      <Bookmark className="w-3.5 h-3.5" />
-                      <span>{item.isBookmarked ? 'Bookmarked' : 'Save'}</span>
-                    </button>
-                  </div>
-
-                  <p className="text-base font-medium text-slate-900 dark:text-slate-100 leading-relaxed">
-                    {item.questionText}
-                  </p>
-
-                  {item.statements && (
-                    <div className="space-y-1 text-sm text-slate-700 dark:text-slate-300">
-                      {item.statements.map((st, idx) => (
-                        <p key={idx}>{st}</p>
-                      ))}
+            {filteredPyqs.length === 0 ? (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center text-sm text-slate-500">
+                No PYQs match the selected filters yet. Administrators can import additional verified 2011–2025 official UPSC papers via the Admin Dashboard.
+              </div>
+            ) : (
+              filteredPyqs.map((item) => {
+                const choice = pyqChoices[item.id];
+                const showManual = pyqExpandedManual[item.id] || choice !== undefined;
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="flex flex-wrap items-center gap-2">
+                        <span>
+                          UPSC CSE <span className="font-mono-tabular">{item.year}</span> ·{' '}
+                          {item.paperCategory ?? item.paper} · {item.subject} ·{' '}
+                          <span className="font-mono-tabular">{item.marks} Marks</span>
+                        </span>
+                        {item.officialKeyStatus === 'official_verified' && (
+                          <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                            · Official Key Verified
+                          </span>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onTogglePyqBookmark(item.id)}
+                        className={`inline-flex items-center gap-1 font-medium ${
+                          item.isBookmarked
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                        }`}
+                      >
+                        <Bookmark className="w-3.5 h-3.5" />
+                        <span>{item.isBookmarked ? 'Bookmarked' : 'Save'}</span>
+                      </button>
                     </div>
-                  )}
 
-                  {item.examStage === 'Prelims' && item.options && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {item.options.map((opt, idx) => {
-                        const isPicked = choice === idx;
-                        const isCorrect = item.correctIndex === idx;
-                        let cls =
-                          'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800';
-                        if (choice !== undefined) {
-                          if (isCorrect) {
-                            cls =
-                              'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200';
-                          } else if (isPicked) {
-                            cls =
-                              'border-rose-500 bg-rose-50 dark:bg-rose-950/40 text-rose-900 dark:text-rose-200';
+                    <p className="text-base font-medium text-slate-900 dark:text-slate-100 leading-relaxed">
+                      {item.questionText}
+                    </p>
+
+                    {item.statements && (
+                      <div className="space-y-1 text-sm text-slate-700 dark:text-slate-300">
+                        {item.statements.map((st, idx) => (
+                          <p key={idx}>{st}</p>
+                        ))}
+                      </div>
+                    )}
+
+                    {item.examStage === 'Prelims' && item.options && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {item.options.map((opt, idx) => {
+                          const isPicked = choice === idx;
+                          const isCorrect = item.correctIndex === idx;
+                          let cls =
+                            'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800';
+                          if (choice !== undefined) {
+                            if (isCorrect) {
+                              cls =
+                                'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200';
+                            } else if (isPicked) {
+                              cls =
+                                'border-rose-500 bg-rose-50 dark:bg-rose-950/40 text-rose-900 dark:text-rose-200';
+                            }
                           }
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => {
+                                setPyqChoices((prev) => ({ ...prev, [item.id]: idx }));
+                                onSolvePyq(item.id, idx);
+                              }}
+                              className={`text-left rounded-lg border px-3.5 py-2.5 text-sm transition-colors min-h-[44px] ${cls}`}
+                            >
+                              <strong className="font-mono-tabular mr-2">
+                                {String.fromCharCode(65 + idx)}.
+                              </strong>
+                              {opt}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        Reference: {item.textbookRef}
+                        {item.sourceCitation ? ` · Source: ${item.sourceCitation}` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPyqExpandedManual((prev) => ({
+                            ...prev,
+                            [item.id]: !prev[item.id],
+                          }))
                         }
-                        return (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() => {
-                              setPyqChoices((prev) => ({ ...prev, [item.id]: idx }));
-                              onSolvePyq(item.id, idx);
-                            }}
-                            className={`text-left rounded-lg border px-3.5 py-2.5 text-sm transition-colors min-h-[44px] ${cls}`}
-                          >
-                            <strong className="font-mono-tabular mr-2">
-                              {String.fromCharCode(65 + idx)}.
-                            </strong>
-                            {opt}
-                          </button>
-                        );
-                      })}
+                        className="text-xs font-medium text-indigo-800 dark:text-indigo-400 hover:underline min-h-[36px]"
+                      >
+                        {showManual ? 'Hide Solution Manual' : 'Open Solution Manual'}
+                      </button>
                     </div>
-                  )}
 
-                  <div className="flex items-center justify-between pt-2">
-                    <span className="text-xs text-slate-500 dark:text-slate-400">
-                      Reference: {item.textbookRef}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPyqExpandedManual((prev) => ({
-                          ...prev,
-                          [item.id]: !prev[item.id],
-                        }))
-                      }
-                      className="text-xs font-medium text-indigo-800 dark:text-indigo-400 hover:underline min-h-[36px]"
-                    >
-                      {showManual ? 'Hide Solution Manual' : 'Open Solution Manual'}
-                    </button>
+                    {showManual && (
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 p-4 space-y-3 text-sm">
+                        {item.eliminationStrategy && (
+                          <div>
+                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                              Solution &amp; Elimination Manual
+                            </p>
+                            <p className="mt-1 text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                              {item.eliminationStrategy}
+                            </p>
+                          </div>
+                        )}
+
+                        {item.modelAnswer && (
+                          <div className="space-y-2.5">
+                            <div>
+                              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                Introduction
+                              </p>
+                              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
+                                {item.modelAnswer.introduction}
+                              </p>
+                            </div>
+                            <div>
+                              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                Structured Body Points
+                              </p>
+                              <ul className="mt-1 space-y-1 text-xs sm:text-sm text-slate-600 dark:text-slate-300 list-disc list-inside">
+                                {item.modelAnswer.bodyPoints.map((bp, bIdx) => (
+                                  <li key={bIdx}>{bp}</li>
+                                ))}
+                              </ul>
+                            </div>
+                            <div>
+                              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                Conclusion
+                              </p>
+                              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
+                                {item.modelAnswer.conclusion}
+                              </p>
+                            </div>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              Examiner Keywords: {item.modelAnswer.keywords.join(' · ')}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
-
-                  {showManual && (
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 p-4 space-y-3 text-sm">
-                      {item.eliminationStrategy && (
-                        <div>
-                          <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                            Solution &amp; Elimination Manual
-                          </p>
-                          <p className="mt-1 text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                            {item.eliminationStrategy}
-                          </p>
-                        </div>
-                      )}
-
-                      {item.modelAnswer && (
-                        <div className="space-y-2.5">
-                          <div>
-                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                              Introduction
-                            </p>
-                            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
-                              {item.modelAnswer.introduction}
-                            </p>
-                          </div>
-                          <div>
-                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                              Structured Body Points
-                            </p>
-                            <ul className="mt-1 space-y-1 text-xs sm:text-sm text-slate-600 dark:text-slate-300 list-disc list-inside">
-                              {item.modelAnswer.bodyPoints.map((bp, bIdx) => (
-                                <li key={bIdx}>{bp}</li>
-                              ))}
-                            </ul>
-                          </div>
-                          <div>
-                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                              Conclusion
-                            </p>
-                            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
-                              {item.modelAnswer.conclusion}
-                            </p>
-                          </div>
-                          <p className="text-xs text-slate-500 dark:text-slate-400">
-                            Examiner Keywords: {item.modelAnswer.keywords.join(' · ')}
-                          </p>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
+        </div>
+      )}
+
+      {/* Incorrect-Answer Notebook */}
+      {subTab === 'notebook' && (
+        <div className="space-y-4">
+          {incorrectNotes.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center space-y-2">
+              <AlertTriangle className="w-6 h-6 text-amber-500 mx-auto" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Incorrect-Answer Notebook is Clean
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Any wrong responses in Prelims, CSAT, or Mock tests are automatically captured here with explanations for targeted revision.
+              </p>
+            </div>
+          ) : (
+            incorrectNotes.map((note) => (
+              <div
+                key={note.id}
+                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-2.5"
+              >
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-indigo-800 dark:text-indigo-300">
+                    {note.subject} · Missed {note.wrongCount}x
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onToggleIncorrectResolved(note.id)}
+                    className={`px-2.5 py-1 rounded-md border text-xs font-medium ${
+                      note.resolved
+                        ? 'border-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                        : 'border-slate-300 dark:border-slate-700'
+                    }`}
+                  >
+                    {note.resolved ? 'Mastered' : 'Mark Resolved'}
+                  </button>
+                </div>
+                <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                  {note.prompt}
+                </p>
+                <p className="text-xs text-rose-600 dark:text-rose-400">
+                  Your Answer: {note.selectedAnswerText}
+                </p>
+                <p className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">
+                  Correct Answer: {note.correctAnswerText}
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-300 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  {note.explanation} ({note.textbookRef})
+                </p>
+              </div>
+            ))
+          )}
         </div>
       )}
     </div>

@@ -2,6 +2,8 @@ import type {
   CurrentAffairArticle,
   DailyActivityEntry,
   ForumThread,
+  IncorrectNoteItem,
+  MainsSubmission,
   PYQItem,
   QuizAttempt,
   QuizBank,
@@ -23,10 +25,15 @@ import {
   createSeedTextbooks,
   getTodayKey,
 } from '../data/upscSeedData';
+import {
+  createExtendedPyqs,
+  createExtendedQuizBanks,
+  enrichSeedCurrentAffair,
+} from '../data/upscExtendedSeedData';
 
 const DB_NAME = 'sankalp_upsc_db';
-const DB_VERSION = 1;
-const FALLBACK_STORAGE_KEY = 'sankalp_upsc_fallback_state_v1';
+const DB_VERSION = 2;
+const FALLBACK_STORAGE_KEY = 'sankalp_upsc_fallback_state_v2';
 
 const STORES = [
   'study_modules',
@@ -39,6 +46,8 @@ const STORES = [
   'forum_threads',
   'sync_outbox',
   'app_settings',
+  'incorrect_notes',
+  'mains_submissions',
 ] as const;
 
 type StoreName = (typeof STORES)[number];
@@ -54,21 +63,41 @@ export interface AppDatabaseSnapshot {
   forumThreads: ForumThread[];
   syncOutbox: SyncOutboxItem[];
   goalConfig: StudyGoalConfig;
+  incorrectNotes: IncorrectNoteItem[];
+  mainsSubmissions: MainsSubmission[];
+  bookmarkedQuestionIds: string[];
+  lastSyncedAt: string | null;
 }
 
-function buildSeedSnapshot(): AppDatabaseSnapshot {
+function mergeById<T extends { id: string }>(existing: T[], additions: T[]): T[] {
+  const seen = new Set(existing.map((i) => i.id));
+  const merged = [...existing];
+  for (const item of additions) {
+    if (!seen.has(item.id)) {
+      merged.push(item);
+      seen.add(item.id);
+    }
+  }
+  return merged;
+}
+
+export function buildSeedSnapshot(): AppDatabaseSnapshot {
   const todayKey = getTodayKey();
   return {
     studyModules: createSeedTextbooks(),
-    currentAffairs: createSeedCurrentAffairs(todayKey),
-    quizBanks: createSeedQuizzes(),
+    currentAffairs: createSeedCurrentAffairs(todayKey).map(enrichSeedCurrentAffair),
+    quizBanks: [...createSeedQuizzes(), ...createExtendedQuizBanks()],
     quizAttempts: createSeedAttempts(todayKey),
-    pyqPapers: createSeedPyqs(),
+    pyqPapers: [...createSeedPyqs(), ...createExtendedPyqs()],
     activityLogs: createSeedActivityLogs(todayKey),
     revisionTasks: createSeedRevisionTasks(todayKey),
     forumThreads: createSeedForumThreads(todayKey),
     syncOutbox: [],
     goalConfig: createInitialGoalConfig(todayKey),
+    incorrectNotes: [],
+    mainsSubmissions: [],
+    bookmarkedQuestionIds: [],
+    lastSyncedAt: null,
   };
 }
 
@@ -78,6 +107,17 @@ function openIndexedDb(): Promise<IDBDatabase> {
       reject(new Error('IndexedDB unavailable'));
       return;
     }
+    let settled = false;
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      reject(err);
+    };
+    const timer = window.setTimeout(() => {
+      finishReject(new Error('IndexedDB open timed out'));
+    }, 1200);
+
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
@@ -92,6 +132,8 @@ function openIndexedDb(): Promise<IDBDatabase> {
         forum_threads: 'id',
         sync_outbox: 'id',
         app_settings: 'key',
+        incorrect_notes: 'id',
+        mains_submissions: 'clientSubmissionId',
       };
       for (const storeName of STORES) {
         if (!db.objectStoreNames.contains(storeName)) {
@@ -99,8 +141,25 @@ function openIndexedDb(): Promise<IDBDatabase> {
         }
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('Failed to open IndexedDB'));
+    request.onblocked = () => {
+      finishReject(new Error('IndexedDB upgrade blocked by open connection'));
+    };
+    request.onsuccess = () => {
+      if (settled) {
+        request.result.close();
+        return;
+      }
+      settled = true;
+      window.clearTimeout(timer);
+      const db = request.result;
+      db.onversionchange = () => {
+        db.close();
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      finishReject(request.error ?? new Error('Failed to open IndexedDB'));
+    };
   });
 }
 
@@ -141,9 +200,20 @@ function saveFallback(snapshot: AppDatabaseSnapshot): void {
 
 function loadFallback(): AppDatabaseSnapshot | null {
   try {
-    const raw = localStorage.getItem(FALLBACK_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(FALLBACK_STORAGE_KEY) ||
+      localStorage.getItem('sankalp_upsc_fallback_state_v1');
     if (!raw) return null;
-    return JSON.parse(raw) as AppDatabaseSnapshot;
+    const parsed = JSON.parse(raw) as Partial<AppDatabaseSnapshot>;
+    const seed = buildSeedSnapshot();
+    return {
+      ...seed,
+      ...parsed,
+      incorrectNotes: parsed.incorrectNotes ?? [],
+      mainsSubmissions: parsed.mainsSubmissions ?? [],
+      bookmarkedQuestionIds: parsed.bookmarkedQuestionIds ?? [],
+      lastSyncedAt: parsed.lastSyncedAt ?? null,
+    };
   } catch {
     return null;
   }
@@ -154,23 +224,25 @@ export async function loadDatabaseSnapshot(): Promise<AppDatabaseSnapshot> {
     const db = await openIndexedDb();
     const existingModules = await readAllFromStore<TextbookModule>(db, 'study_modules');
     if (existingModules.length === 0) {
+      db.close();
       const seed = buildSeedSnapshot();
       await persistDatabaseSnapshot(seed);
-      db.close();
       return seed;
     }
 
     const [
       studyModules,
-      currentAffairs,
+      currentAffairsRaw,
       quizBanks,
       quizAttempts,
-      pyqPapers,
+      pyqPapersRaw,
       activityLogs,
       revisionTasks,
       forumThreads,
       syncOutbox,
       settingsRows,
+      incorrectNotes,
+      mainsSubmissions,
     ] = await Promise.all([
       readAllFromStore<TextbookModule>(db, 'study_modules'),
       readAllFromStore<CurrentAffairArticle>(db, 'current_affairs'),
@@ -181,12 +253,16 @@ export async function loadDatabaseSnapshot(): Promise<AppDatabaseSnapshot> {
       readAllFromStore<RevisionTask>(db, 'revision_tasks'),
       readAllFromStore<ForumThread>(db, 'forum_threads'),
       readAllFromStore<SyncOutboxItem>(db, 'sync_outbox'),
-      readAllFromStore<{ key: string; value: StudyGoalConfig }>(db, 'app_settings'),
+      readAllFromStore<{ key: string; value: unknown }>(db, 'app_settings'),
+      readAllFromStore<IncorrectNoteItem>(db, 'incorrect_notes'),
+      readAllFromStore<MainsSubmission>(db, 'mains_submissions'),
     ]);
 
     db.close();
 
     const goalRow = settingsRows.find((r) => r.key === 'goalConfig');
+    const bookmarksRow = settingsRows.find((r) => r.key === 'bookmarkedQuestionIds');
+    const syncRow = settingsRows.find((r) => r.key === 'lastSyncedAt');
     const todayKey = getTodayKey();
     const bookOrder = [
       'book-polity',
@@ -201,18 +277,24 @@ export async function loadDatabaseSnapshot(): Promise<AppDatabaseSnapshot> {
       const ib = bookOrder.indexOf(b.id);
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
-    const seedQuizzes = createSeedQuizzes();
+
+    const allSeedQuizzes = [...createSeedQuizzes(), ...createExtendedQuizBanks()];
     const downloadedQuizIds = new Set(
       quizBanks.filter((q) => q.isDownloaded).map((q) => q.id)
     );
-    const mergedQuizzes = seedQuizzes.map((sq) => ({
+    const mergedQuizzes = allSeedQuizzes.map((sq) => ({
       ...sq,
       isDownloaded: downloadedQuizIds.size > 0 ? downloadedQuizIds.has(sq.id) : sq.isDownloaded,
     }));
+
+    const currentAffairs = currentAffairsRaw.map(enrichSeedCurrentAffair);
+    const pyqPapers = mergeById(pyqPapersRaw, createExtendedPyqs());
+
     currentAffairs.sort((a, b) => b.date.localeCompare(a.date));
     quizAttempts.sort((a, b) => b.completedAt.localeCompare(a.completedAt));
     pyqPapers.sort((a, b) => b.year - a.year);
     forumThreads.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    mainsSubmissions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
     return {
       studyModules,
@@ -224,7 +306,11 @@ export async function loadDatabaseSnapshot(): Promise<AppDatabaseSnapshot> {
       revisionTasks,
       forumThreads,
       syncOutbox,
-      goalConfig: goalRow?.value ?? createInitialGoalConfig(todayKey),
+      goalConfig: (goalRow?.value as StudyGoalConfig) ?? createInitialGoalConfig(todayKey),
+      incorrectNotes,
+      mainsSubmissions,
+      bookmarkedQuestionIds: (bookmarksRow?.value as string[]) ?? [],
+      lastSyncedAt: (syncRow?.value as string | null) ?? null,
     };
   } catch {
     const fallback = loadFallback();
@@ -249,7 +335,13 @@ export async function persistDatabaseSnapshot(snapshot: AppDatabaseSnapshot): Pr
       writeAllToStore(db, 'revision_tasks', snapshot.revisionTasks),
       writeAllToStore(db, 'forum_threads', snapshot.forumThreads),
       writeAllToStore(db, 'sync_outbox', snapshot.syncOutbox),
-      writeAllToStore(db, 'app_settings', [{ key: 'goalConfig', value: snapshot.goalConfig }]),
+      writeAllToStore(db, 'incorrect_notes', snapshot.incorrectNotes),
+      writeAllToStore(db, 'mains_submissions', snapshot.mainsSubmissions),
+      writeAllToStore(db, 'app_settings', [
+        { key: 'goalConfig', value: snapshot.goalConfig },
+        { key: 'bookmarkedQuestionIds', value: snapshot.bookmarkedQuestionIds },
+        { key: 'lastSyncedAt', value: snapshot.lastSyncedAt },
+      ]),
     ]);
     db.close();
   } catch {

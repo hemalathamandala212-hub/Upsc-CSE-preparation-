@@ -20,6 +20,7 @@ interface StudySettingsModalProps {
   onSyncOutbox: () => void;
   onInAppToast: (message: string) => void;
   streakDays: number;
+  lastSyncedAt?: string | null;
 }
 
 export const StudySettingsModal: React.FC<StudySettingsModalProps> = ({
@@ -32,6 +33,7 @@ export const StudySettingsModal: React.FC<StudySettingsModalProps> = ({
   onSyncOutbox,
   onInAppToast,
   streakDays,
+  lastSyncedAt,
 }) => {
   const isOnline = useOnlineStatus();
   const [draft, setDraft] = useState<StudyGoalConfig>(goalConfig);
@@ -286,6 +288,14 @@ export const StudySettingsModal: React.FC<StudySettingsModalProps> = ({
             </span>
             <span aria-hidden="true">·</span>
             <span>{isOnline ? 'Online' : 'Offline'}</span>
+            {lastSyncedAt && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  Last sync: <strong className="font-mono-tabular">{new Date(lastSyncedAt).toLocaleTimeString()}</strong>
+                </span>
+              </>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 pt-1">

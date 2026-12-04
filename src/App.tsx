@@ -6,12 +6,18 @@ import {
   MessageSquare,
   Moon,
   Newspaper,
+  PenTool,
+  Shield,
   Sun,
+  UserCircle2,
 } from 'lucide-react';
 import type {
   DailyActivityEntry,
   ForumThread,
   GSPaper,
+  IncorrectNoteItem,
+  MainsSubmission,
+  Question,
   QuizAttempt,
   RevisionTask,
   StorageSummary,
@@ -20,7 +26,9 @@ import type {
   SyncOutboxItem,
 } from './types/upsc';
 import { getTodayKey } from './data/upscSeedData';
+import { createSeedMainsQuestions } from './data/upscExtendedSeedData';
 import {
+  buildSeedSnapshot,
   estimateOfflineStorage,
   loadDatabaseSnapshot,
   persistDatabaseSnapshot,
@@ -35,19 +43,33 @@ import {
 } from './utils/gamification';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { dispatchStudyNotification } from './utils/notifications';
+import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { apiRequest } from './lib/apiClient';
 import { DashboardView } from './components/DashboardView';
 import { CurrentAffairsView } from './components/CurrentAffairsView';
 import { PracticeView } from './components/PracticeView';
+import { MainsView } from './components/MainsView';
 import { LibraryView } from './components/LibraryView';
 import { ForumView } from './components/ForumView';
+import { AdminDashboardView } from './components/AdminDashboardView';
 import { StudySettingsModal } from './components/StudySettingsModal';
+import { AuthModal } from './components/AuthModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
-type NavTab = 'dashboard' | 'affairs' | 'practice' | 'library' | 'forum';
+type NavTab =
+  | 'dashboard'
+  | 'affairs'
+  | 'practice'
+  | 'mains'
+  | 'library'
+  | 'forum'
+  | 'admin';
 
-export default function App() {
+function AppShell() {
   const isOnline = useOnlineStatus();
+  const { user, session, isEditorOrAdmin } = useAuth();
   const todayKey = useMemo(() => getTodayKey(), []);
+  const mainsQuestions = useMemo(() => createSeedMainsQuestions(), []);
 
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [focusedLibrarySubject, setFocusedLibrarySubject] = useState<SubjectId | null>(null);
@@ -66,8 +88,10 @@ export default function App() {
     pendingOutboxCount: 0,
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const unlockedBadgeIdsRef = useRef<Set<string> | null>(null);
+  const flushingOutboxRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -79,15 +103,21 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toastMessage]);
 
-  // Load IndexedDB snapshot on mount
+  // Load IndexedDB snapshot on mount with synchronous seed fallback
   useEffect(() => {
     let mounted = true;
-    loadDatabaseSnapshot().then(async (loaded) => {
-      if (!mounted) return;
-      setSnapshot(loaded);
-      const summary = await estimateOfflineStorage(loaded);
-      if (mounted) setStorageSummary(summary);
-    });
+    loadDatabaseSnapshot()
+      .then(async (loaded) => {
+        if (!mounted) return;
+        setSnapshot(loaded);
+        const summary = await estimateOfflineStorage(loaded);
+        if (mounted) setStorageSummary(summary);
+      })
+      .catch(() => {
+        if (mounted) {
+          setSnapshot(buildSeedSnapshot());
+        }
+      });
     return () => {
       mounted = false;
     };
@@ -105,7 +135,6 @@ export default function App() {
     }
   }, [darkMode]);
 
-  // Persist snapshot changes & recompute storage estimate
   const updateSnapshot = useCallback(
     (updater: (prev: AppDatabaseSnapshot) => AppDatabaseSnapshot) => {
       setSnapshot((prev) => {
@@ -121,28 +150,108 @@ export default function App() {
     []
   );
 
-  // Automatic Background Sync flush when coming back online
-  const flushOutbox = useCallback(() => {
-    updateSnapshot((prev) => {
-      const pendingCount = prev.syncOutbox.filter((i) => i.status === 'queued').length;
-      if (pendingCount === 0) return prev;
+  // Cloud + local background synchronization with duplicate prevention
+  const flushOutbox = useCallback(async () => {
+    if (!snapshot) return;
+    const pendingCount = snapshot.syncOutbox.filter((i) => i.status === 'queued').length;
 
-      return {
-        ...prev,
-        quizAttempts: prev.quizAttempts.map((a) => ({ ...a, syncStatus: 'synced' })),
-        forumThreads: prev.forumThreads.map((t) => ({
-          ...t,
-          syncStatus: 'synced',
-          replies: t.replies.map((r) => ({ ...r, syncStatus: 'synced' })),
-        })),
-        syncOutbox: prev.syncOutbox.map((item) => ({ ...item, status: 'synced' })),
-      };
-    });
-  }, [updateSnapshot]);
+    if (session?.access_token && isOnline) {
+      try {
+        const modeMap: Record<
+          QuizAttempt['mode'],
+          'subject' | 'custom' | 'mock_gs1' | 'mock_csat' | 'daily_quiz'
+        > = {
+          subject: 'subject',
+          custom: 'custom',
+          mock: 'mock_gs1',
+          csat: 'mock_csat',
+          daily_ca: 'daily_quiz',
+        };
+        const res = await apiRequest<{ syncedAt: string }>('/api/v1/sync/push', {
+          method: 'POST',
+          accessToken: session.access_token,
+          body: {
+            attempts: snapshot.quizAttempts
+              .filter((a) => a.syncStatus === 'pending')
+              .map((a) => ({
+                client_attempt_id: a.attemptId,
+                test_title: a.testTitle,
+                attempt_mode: modeMap[a.mode] ?? 'subject',
+                started_at: a.startedAt,
+                completed_at: a.completedAt,
+                duration_used_sec: a.durationUsedSec,
+                score: a.score,
+                max_marks: a.maxMarks,
+                correct_count: a.correctCount,
+                incorrect_count: a.incorrectCount,
+                unattempted_count: a.unattemptedCount,
+                accuracy_pct: a.accuracyPct,
+                subject_breakdown: a.subjectBreakdown,
+                marked_for_review: a.markedForReview,
+              })),
+            revisionTasks: snapshot.revisionTasks.map((t) => ({
+              client_task_id: t.id,
+              title: t.title,
+              priority: t.priority,
+              due_date: t.dueDate,
+              interval_day: t.intervalDay,
+              completed: t.completed,
+            })),
+            progressLogs: snapshot.activityLogs.slice(-30).map((l) => ({
+              date_key: l.dateKey,
+              study_minutes: l.studyMinutes,
+              mcqs_solved: l.mcqsSolved,
+              briefs_read: l.briefsRead,
+              chapters_completed: l.chaptersCompleted,
+              revisions_cleared: l.revisionsCleared,
+            })),
+          },
+        });
+
+        updateSnapshot((prev) => ({
+          ...prev,
+          lastSyncedAt: res.syncedAt,
+          quizAttempts: prev.quizAttempts.map((a) => ({ ...a, syncStatus: 'synced' })),
+          mainsSubmissions: prev.mainsSubmissions.map((m) => ({ ...m, syncStatus: 'synced' })),
+          forumThreads: prev.forumThreads.map((t) => ({
+            ...t,
+            syncStatus: 'synced',
+            replies: t.replies.map((r) => ({ ...r, syncStatus: 'synced' })),
+          })),
+          syncOutbox: prev.syncOutbox.map((item) => ({ ...item, status: 'synced' })),
+        }));
+        return;
+      } catch {
+        // Keep queued in IndexedDB for retry if backend unreachable
+        return;
+      }
+    }
+
+    if (pendingCount === 0) return;
+
+    updateSnapshot((prev) => ({
+      ...prev,
+      quizAttempts: prev.quizAttempts.map((a) => ({ ...a, syncStatus: 'synced' })),
+      forumThreads: prev.forumThreads.map((t) => ({
+        ...t,
+        syncStatus: 'synced',
+        replies: t.replies.map((r) => ({ ...r, syncStatus: 'synced' })),
+      })),
+      syncOutbox: prev.syncOutbox.map((item) => ({ ...item, status: 'synced' })),
+    }));
+  }, [snapshot, session?.access_token, isOnline, updateSnapshot]);
 
   useEffect(() => {
-    if (isOnline && snapshot && snapshot.syncOutbox.some((i) => i.status === 'queued')) {
-      flushOutbox();
+    if (
+      !flushingOutboxRef.current &&
+      isOnline &&
+      snapshot &&
+      snapshot.syncOutbox.some((i) => i.status === 'queued')
+    ) {
+      flushingOutboxRef.current = true;
+      void flushOutbox().finally(() => {
+        flushingOutboxRef.current = false;
+      });
       showToast('Back online — queued offline activity synced.');
     }
   }, [isOnline, snapshot, flushOutbox, showToast]);
@@ -198,7 +307,6 @@ export default function App() {
     });
   }, [snapshot, streakStats, todayKey]);
 
-  // Announce newly unlocked milestone badges
   useEffect(() => {
     if (badges.length === 0) return;
     const currentUnlocked = new Set(badges.filter((b) => b.unlocked).map((b) => b.id));
@@ -240,7 +348,6 @@ export default function App() {
     );
   }, [snapshot, todayKey]);
 
-  // Helper to update today's activity metrics
   const bumpTodayActivity = (
     logs: DailyActivityEntry[],
     delta: Partial<Omit<DailyActivityEntry, 'dateKey'>>
@@ -284,10 +391,9 @@ export default function App() {
     payload,
     createdAt: new Date().toISOString(),
     retryCount: 0,
-    status: isOnline ? 'synced' : 'queued',
+    status: isOnline && !session ? 'synced' : 'queued',
   });
 
-  // Handlers
   const handleLogStudySession = (minutes: number) => {
     updateSnapshot((prev) => ({
       ...prev,
@@ -384,25 +490,54 @@ export default function App() {
     }));
   };
 
-  const handleSaveAttempt = (attempt: QuizAttempt) => {
+  const handleSaveAttempt = (attempt: QuizAttempt, questionPool: Question[]) => {
     const solvedCount = attempt.correctCount + attempt.incorrectCount;
     const mins = Math.max(5, Math.round(attempt.durationUsedSec / 60));
     const syncedAttempt: QuizAttempt = {
       ...attempt,
-      syncStatus: isOnline ? 'synced' : 'pending',
+      syncStatus: isOnline && !session ? 'synced' : 'pending',
     };
-    updateSnapshot((prev) => ({
-      ...prev,
-      quizAttempts: [syncedAttempt, ...prev.quizAttempts],
-      activityLogs: bumpTodayActivity(prev.activityLogs, {
-        mcqsSolved: solvedCount,
-        studyMinutes: mins,
-      }),
-      syncOutbox: [
-        ...prev.syncOutbox,
-        makeOutboxItem('quiz_attempt', 'SUBMIT_TEST', syncedAttempt),
-      ],
-    }));
+
+    updateSnapshot((prev) => {
+      // Automatically capture wrong responses into Incorrect-Answer Notebook
+      const notesMap = new Map<string, IncorrectNoteItem>(
+        prev.incorrectNotes.map((n) => [n.questionId, n])
+      );
+      for (const q of questionPool) {
+        const chosen = attempt.answers[q.id];
+        if (chosen !== undefined && chosen !== q.correctIndex) {
+          const existing = notesMap.get(q.id);
+          notesMap.set(q.id, {
+            id: existing?.id ?? `note-${q.id}`,
+            questionId: q.id,
+            subject: q.subject,
+            prompt: q.prompt,
+            correctAnswerText: q.options[q.correctIndex] ?? '',
+            selectedAnswerText: q.options[chosen] ?? '',
+            explanation: q.explanation,
+            textbookRef: q.textbookRef,
+            wrongCount: (existing?.wrongCount ?? 0) + 1,
+            userNote: existing?.userNote ?? '',
+            resolved: false,
+            lastMissedAt: attempt.completedAt,
+          });
+        }
+      }
+
+      return {
+        ...prev,
+        quizAttempts: [syncedAttempt, ...prev.quizAttempts],
+        incorrectNotes: Array.from(notesMap.values()),
+        activityLogs: bumpTodayActivity(prev.activityLogs, {
+          mcqsSolved: solvedCount,
+          studyMinutes: mins,
+        }),
+        syncOutbox: [
+          ...prev.syncOutbox,
+          makeOutboxItem('quiz_attempt', 'SUBMIT_TEST', syncedAttempt),
+        ],
+      };
+    });
   };
 
   const handleToggleQuizOffline = (quizId: string) => {
@@ -412,6 +547,54 @@ export default function App() {
         q.id === quizId ? { ...q, isDownloaded: !q.isDownloaded } : q
       ),
     }));
+  };
+
+  const handleToggleQuestionBookmark = (questionId: string) => {
+    updateSnapshot((prev) => {
+      const exists = prev.bookmarkedQuestionIds.includes(questionId);
+      return {
+        ...prev,
+        bookmarkedQuestionIds: exists
+          ? prev.bookmarkedQuestionIds.filter((id) => id !== questionId)
+          : [questionId, ...prev.bookmarkedQuestionIds],
+      };
+    });
+  };
+
+  const handleToggleIncorrectResolved = (noteId: string) => {
+    updateSnapshot((prev) => ({
+      ...prev,
+      incorrectNotes: prev.incorrectNotes.map((n) =>
+        n.id === noteId ? { ...n, resolved: !n.resolved } : n
+      ),
+    }));
+  };
+
+  const handleSaveMainsSubmission = (submission: MainsSubmission) => {
+    updateSnapshot((prev) => {
+      const idx = prev.mainsSubmissions.findIndex(
+        (s) => s.clientSubmissionId === submission.clientSubmissionId
+      );
+      const nextList =
+        idx >= 0
+          ? prev.mainsSubmissions.map((s, i) => (i === idx ? submission : s))
+          : [submission, ...prev.mainsSubmissions];
+
+      return {
+        ...prev,
+        mainsSubmissions: nextList,
+        activityLogs:
+          submission.status === 'submitted'
+            ? bumpTodayActivity(prev.activityLogs, {
+                studyMinutes: Math.max(5, Math.round(submission.timeSpentSec / 60)),
+              })
+            : prev.activityLogs,
+        syncOutbox: [
+          ...prev.syncOutbox,
+          makeOutboxItem('mains_submission', 'UPSERT', submission),
+        ],
+      };
+    });
   };
 
   const handleSolvePyq = (pyqId: string) => {
@@ -496,7 +679,7 @@ export default function App() {
       body: input.body,
       subject: input.subject,
       gsPaper: input.gsPaper,
-      author: 'Vikramaditya R.',
+      author: user?.email?.split('@')[0] || 'Aspirant',
       createdAt: todayKey,
       upvotes: 1,
       upvotedByMe: true,
@@ -522,7 +705,7 @@ export default function App() {
   const handleAddReply = (threadId: string, body: string) => {
     const reply = {
       id: `rep-${Date.now()}`,
-      author: 'Vikramaditya R.',
+      author: user?.email?.split('@')[0] || 'Aspirant',
       role: 'You',
       body,
       createdAt: todayKey,
@@ -593,8 +776,10 @@ export default function App() {
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'affairs', label: 'Affairs', icon: Newspaper },
     { id: 'practice', label: 'Practice', icon: ClipboardCheck },
+    { id: 'mains', label: 'Mains', icon: PenTool },
     { id: 'library', label: 'Library', icon: BookOpen },
     { id: 'forum', label: 'Forum', icon: MessageSquare },
+    ...(isEditorOrAdmin ? [{ id: 'admin' as const, label: 'Admin', icon: Shield }] : []),
   ];
 
   if (!snapshot) {
@@ -607,10 +792,8 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#FAF9F6] text-slate-900 dark:bg-[#0B1120] dark:text-slate-100 pb-20 md:pb-12 transition-colors">
-      {/* Three-Zone Top Bar Contract (<= 48px mobile, 64px desktop) */}
       <header className="sticky top-0 z-30 h-12 md:h-16 border-b border-slate-200 dark:border-slate-800 bg-[#FAF9F6]/90 dark:bg-[#0B1120]/90 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
+        <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
           <button
             type="button"
             onClick={() => setActiveTab('dashboard')}
@@ -619,10 +802,9 @@ export default function App() {
             Sankalp IAS
           </button>
 
-          {/* Zone 2: 5 concise single-line text nav links */}
           <nav
             aria-label="Primary navigation"
-            className="hidden md:flex items-center gap-6 h-full"
+            className="hidden md:flex items-center gap-5 h-full"
           >
             {navItems.map((item) => {
               const active = activeTab === item.id;
@@ -644,31 +826,33 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Single Primary Action (Dark/Light Mode Toggle) */}
-          <div className="flex items-center shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAuthModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap min-h-[38px]"
+            >
+              <UserCircle2 className="w-3.5 h-3.5 text-indigo-800 dark:text-indigo-400" />
+              <span>{user ? user.email?.split('@')[0] : 'Sign In'}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setDarkMode((prev) => !prev)}
               aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 min-h-[38px]"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap min-h-[38px]"
             >
               {darkMode ? (
-                <>
-                  <Sun className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Light Mode</span>
-                </>
+                <Sun className="w-3.5 h-3.5 text-amber-400" />
               ) : (
-                <>
-                  <Moon className="w-3.5 h-3.5 text-indigo-800" />
-                  <span>Dark Mode</span>
-                </>
+                <Moon className="w-3.5 h-3.5 text-indigo-800" />
               )}
+              <span className="hidden lg:inline">{darkMode ? 'Light' : 'Dark'}</span>
             </button>
           </div>
         </div>
       </header>
 
-      {/* Main Content Viewport */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 sm:pt-8">
         {activeTab === 'dashboard' && (
           <DashboardView
@@ -700,6 +884,7 @@ export default function App() {
             articles={snapshot.currentAffairs}
             onToggleRead={handleToggleArticleRead}
             onToggleBookmark={handleToggleArticleBookmark}
+            onLaunchDailyQuiz={() => setActiveTab('practice')}
           />
         )}
 
@@ -708,10 +893,23 @@ export default function App() {
             quizBanks={snapshot.quizBanks}
             attempts={snapshot.quizAttempts}
             pyqs={snapshot.pyqPapers}
+            incorrectNotes={snapshot.incorrectNotes}
+            bookmarkedQuestionIds={snapshot.bookmarkedQuestionIds}
             onSaveAttempt={handleSaveAttempt}
             onToggleQuizOffline={handleToggleQuizOffline}
             onSolvePyq={handleSolvePyq}
             onTogglePyqBookmark={handleTogglePyqBookmark}
+            onToggleQuestionBookmark={handleToggleQuestionBookmark}
+            onToggleIncorrectResolved={handleToggleIncorrectResolved}
+          />
+        )}
+
+        {activeTab === 'mains' && (
+          <MainsView
+            questions={mainsQuestions}
+            submissions={snapshot.mainsSubmissions}
+            onSaveSubmission={handleSaveMainsSubmission}
+            onToast={showToast}
           />
         )}
 
@@ -735,14 +933,20 @@ export default function App() {
             onUpvoteReply={handleUpvoteReply}
           />
         )}
+
+        {activeTab === 'admin' && (
+          <AdminDashboardView
+            onToast={showToast}
+            onOpenAuth={() => setAuthModalOpen(true)}
+          />
+        )}
       </main>
 
-      {/* Mobile Bottom Navigation Bar (h-14 = 56px; total sticky mobile = 48+56 = 104px = 12.3% <= 15%) */}
       <nav
         aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-14 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md grid grid-cols-5 items-center"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-14 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md grid grid-cols-6 items-center"
       >
-        {navItems.map((item) => {
+        {navItems.slice(0, 6).map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
           return (
@@ -757,14 +961,13 @@ export default function App() {
                   : 'text-slate-500 dark:text-slate-400'
               }`}
             >
-              <Icon className="w-5 h-5" />
+              <Icon className="w-4 h-4" />
               <span className="text-[10px] leading-none">{item.label}</span>
             </button>
           );
         })}
       </nav>
 
-      {/* Study Goals, Push Alerts & Offline Sync Modal */}
       <StudySettingsModal
         isOpen={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -773,17 +976,26 @@ export default function App() {
         storageSummary={storageSummary}
         onDownloadAllOffline={handleDownloadAllPacks}
         onSyncOutbox={() => {
-          flushOutbox();
-          showToast('Pending offline changes synchronized.');
+          void flushOutbox();
+          showToast(
+            snapshot.lastSyncedAt
+              ? `Synced! Last cloud sync: ${new Date(snapshot.lastSyncedAt).toLocaleTimeString()}`
+              : 'Pending offline changes synchronized.'
+          );
         }}
         onInAppToast={showToast}
         streakDays={streakStats.currentStreak}
+        lastSyncedAt={snapshot.lastSyncedAt}
       />
 
-      {/* Offline Connectivity Banner */}
+      <AuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onToast={showToast}
+      />
+
       <OfflineIndicator />
 
-      {/* Subtle Action Toast */}
       {toastMessage && (
         <div
           role="status"
@@ -794,5 +1006,13 @@ export default function App() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <AppShell />
+    </AuthProvider>
   );
 }

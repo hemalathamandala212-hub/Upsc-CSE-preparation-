@@ -197,3 +197,33 @@ export function formatCountdown(seconds: number): string {
   }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
+
+export function countWords(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).length;
+}
+
+export function buildCustomPracticeQuestions(
+  pool: Question[],
+  options: {
+    subject: SubjectId | 'All GS';
+    count: 10 | 25 | 50 | 100;
+    shuffle?: boolean;
+  }
+): Question[] {
+  const filtered =
+    options.subject === 'All GS'
+      ? pool.filter((q) => q.subject !== 'CSAT')
+      : pool.filter((q) => q.subject === options.subject);
+
+  const list = [...filtered];
+  if (options.shuffle) {
+    for (let i = list.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [list[i], list[j]] = [list[j], list[i]];
+    }
+  }
+  return list.slice(0, Math.min(options.count, list.length));
+}
+

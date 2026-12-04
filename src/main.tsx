@@ -6,15 +6,23 @@ import './index.css';
 
 if ('serviceWorker' in navigator) {
   try {
-    registerSW({
-      immediate: true,
-      onOfflineReady() {
-        // Offline precache ready
-      },
-      onRegisterError() {
-        // Ignore service worker registration errors in restricted subpaths/iframes
-      },
-    });
+    if (import.meta.env.PROD) {
+      registerSW({
+        immediate: true,
+        onOfflineReady() {
+          // Offline precache ready
+        },
+        onRegisterError() {
+          // Ignore service worker registration errors in restricted subpaths/iframes
+        },
+      });
+    } else {
+      void navigator.serviceWorker.getRegistrations().then((registrations) => {
+        for (const registration of registrations) {
+          void registration.unregister();
+        }
+      });
+    }
   } catch {
     // Graceful fallback without service worker
   }

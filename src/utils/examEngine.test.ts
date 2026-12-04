@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   advanceRevisionTask,
+  buildCustomPracticeQuestions,
+  countWords,
   filterPyqs,
   formatCountdown,
   scoreUpscAttempt,
@@ -38,10 +40,20 @@ const sampleQuestions: Question[] = [
     explanation: 'Monetary Policy Committee sets the repo rate.',
     textbookRef: 'Ramesh Singh Ch. 12',
   },
+  {
+    id: 'q4',
+    subject: 'CSAT',
+    prompt: 'If a train covers 120 km in 2 hours, what is its speed in m/s?',
+    options: ['16.67 m/s', '20 m/s', '25 m/s', '60 m/s'],
+    correctIndex: 0,
+    explanation: '60 km/h * 5/18 = 16.67 m/s.',
+    textbookRef: 'UPSC CSAT Numeracy',
+  },
 ];
 
 test('scoreUpscAttempt applies +2 / -0.66 negative marking and subject breakdown', () => {
-  const result = scoreUpscAttempt(sampleQuestions, {
+  const gsQuestions = sampleQuestions.slice(0, 3);
+  const result = scoreUpscAttempt(gsQuestions, {
     q1: 0, // +2
     q2: 3, // -0.66
     // q3 unattempted (0)
@@ -58,6 +70,37 @@ test('scoreUpscAttempt applies +2 / -0.66 negative marking and subject breakdown
   assert.ok(polity);
   assert.equal(polity.marks, 1.34);
   assert.equal(polity.accuracyPct, 50);
+});
+
+test('scoreUpscAttempt supports CSAT +2.5 / -0.83 marking', () => {
+  const csatResult = scoreUpscAttempt(
+    [sampleQuestions[3], { ...sampleQuestions[3], id: 'q5' }],
+    { q4: 0, q5: 1 },
+    2.5,
+    0.83
+  );
+  assert.equal(csatResult.score, 1.67);
+  assert.equal(csatResult.maxMarks, 5);
+});
+
+test('countWords and buildCustomPracticeQuestions handle edge cases accurately', () => {
+  assert.equal(countWords(''), 0);
+  assert.equal(countWords('   '), 0);
+  assert.equal(countWords('Cooperative federalism balances Union and State fiscal autonomy.'), 8);
+
+  const gsOnly = buildCustomPracticeQuestions(sampleQuestions, {
+    subject: 'All GS',
+    count: 10,
+    shuffle: false,
+  });
+  assert.equal(gsOnly.length, 3);
+  assert.ok(gsOnly.every((q) => q.subject !== 'CSAT'));
+
+  const polityOnly = buildCustomPracticeQuestions(sampleQuestions, {
+    subject: 'Polity',
+    count: 10,
+  });
+  assert.equal(polityOnly.length, 2);
 });
 
 test('advanceRevisionTask increments spaced repetition interval and schedules next due date', () => {
@@ -120,7 +163,7 @@ test('filterPyqs filters by year, stage, subject, and search query', () => {
     },
     {
       id: 'p2',
-      year: 2023,
+      year: 2011,
       paper: 'GS-III',
       subject: 'Economy',
       examStage: 'Mains',
@@ -133,6 +176,7 @@ test('filterPyqs filters by year, stage, subject, and search query', () => {
   ];
 
   assert.equal(filterPyqs(pyqs, { year: 2024 }).length, 1);
+  assert.equal(filterPyqs(pyqs, { year: 2011 }).length, 1);
   assert.equal(filterPyqs(pyqs, { stage: 'Mains', search: 'fiscal' }).length, 1);
   assert.equal(filterPyqs(pyqs, { subject: 'History' }).length, 0);
   assert.equal(formatCountdown(3665), '01:01:05');
